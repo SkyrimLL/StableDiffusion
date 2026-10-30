@@ -38,7 +38,16 @@ Edit `config.yaml` to customize your benchmark settings:
 
 ### Model Selection
 - `base_filter`: Filter models by base type (e.g., `"sdxl"`, `"sd-1"`, `"sd-2"`)
-- `max_models`: Maximum number of models to benchmark (0 or blank = all models)
+- `use_all_models`: Use every available model matching `base_filter`, ignoring `max_models` and `randomize_models` (default: `false`)
+- `max_models`: Maximum number of models to benchmark when `use_all_models` is `false` (0 or blank = all matching models)
+- `randomize_models`: Randomly select models rather than taking the first N when `use_all_models` is `false` (default: `true`)
+
+By default, the tool uses a random selection limited by `max_models`. To use the
+full list, set `use_all_models: true` or enable **Use All Models** in the HTML
+form. The base-model filter still applies; clear it to include all base types.
+While **Use All Models** is enabled, **Max Models** and **Randomize Models** are
+disabled and greyed out in the form. Turning it off re-enables those controls
+without changing their saved values.
 
 ### Generation Parameters
 - `width` / `height`: Output image dimensions (default: 1024x1024)
@@ -66,6 +75,8 @@ to `config.yaml`, and run the brainstorm from the browser with live status:
 ```bash
 python BrainstormInvokeAI.py --server
 ```
+
+The web UI page is loaded from `templates/index.html` alongside the script.
 
 This opens `http://127.0.0.1:7865` in your browser. From the page you can:
 
@@ -103,7 +114,8 @@ python BrainstormInvokeAI.py --prompt "a beautiful sunset over mountains"
 
 ### Limit Number of Models
 
-Benchmark only the first N models:
+Benchmark a random selection of N models (with `use_all_models: false` and
+`randomize_models: true`, the defaults):
 
 ```bash
 python BrainstormInvokeAI.py --prompt "a beautiful sunset" --max-models 3
@@ -193,12 +205,39 @@ Each JSON file contains:
 ## How It Works
 
 1. **Model Discovery**: Fetches all available models from InvokeAI API
-2. **Filtering**: Applies base model filter and max models limit
+2. **Selection**: Applies the base-model filter, then either uses all matching models or selects up to `max_models` (randomly by default)
 3. **Queue Jobs**: Submits the same prompt to each model with identical settings
 4. **Monitor Progress**: Tracks batch completion and timing
 5. **Save Results**: Exports detailed benchmark data to JSON
 
 ## Robustness & Error Handling
+
+### Persistent model error log
+
+Failures are saved immediately to `data/model_errors.json`, relative to the
+script directory, in both CLI and web server mode. The directory and file are
+created on the first error. This cumulative JSON array keeps entries across runs,
+independently of `logs_path` and `--output`.
+
+Each entry includes a timestamp, run ID, model name/key/base, iteration, batch ID
+(null when submission failed), stage, status, and error message. Submission and
+polling errors include HTTP status/response text or exception details. Failed
+generation batches also include `job_errors` with InvokeAI's queue item ID,
+session ID, error type, message, and traceback when available. If these details
+cannot be retrieved, `error_details_unavailable` explains why. These details are
+also included in the batch's benchmark JSON results, and server error types and
+messages are printed in the console and live web log.
+
+Polling errors are logged even when a later retry succeeds. Timeouts,
+cancellations, and missing batches are also recorded; they indicate
+operational issues and do not necessarily mean the model itself is defective.
+Successful jobs do not add entries. Queued, running, and waiting jobs remain
+monitored until completion or the configured `batch_timeout`, even if their
+status counts do not change for more than a minute. Unchanged counts alone do
+not mean a job is stuck: model loading and generation can take longer, and
+stopping early would miss subsequent server failures.
+Entries are written atomically; an unreadable
+or invalid existing log is reported as an error rather than overwritten.
 
 The tool includes several features to prevent queue stalls and handle interruptions gracefully:
 

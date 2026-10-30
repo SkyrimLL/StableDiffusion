@@ -6,6 +6,7 @@ import time
 import argparse
 import random
 import threading
+import tempfile
 import webbrowser
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,6 +21,76 @@ import traceback
 init(autoreset=True)
 
 CONFIG_FILE = os.path.join(os.path.dirname(__file__), "config.yaml")
+PAGE_TEMPLATE_FILE = os.path.join(os.path.dirname(__file__), "templates", "index.html")
+MODEL_ERRORS_FILE = os.path.join(os.path.dirname(__file__), "data", "model_errors.json")
+
+
+class ModelErrorLog:
+    """Persists model failures without discarding entries from previous runs."""
+
+    def __init__(self, path):
+        self.path = path
+        self._lock = threading.Lock()
+
+    def record(self, context, details):
+        entry = {
+            "timestamp": datetime.now().astimezone().isoformat(),
+            **context,
+            **details,
+        }
+        with self._lock:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            entries = []
+            if os.path.exists(self.path):
+                with open(self.path, 'r', encoding='utf-8') as source:
+                    entries = json.load(source)
+                if not isinstance(entries, list):
+                    raise ValueError(f"Expected a JSON array in {self.path}")
+            entries.append(entry)
+            temporary_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode='w', encoding='utf-8', dir=os.path.dirname(self.path),
+                    suffix='.tmp', delete=False
+                ) as target:
+                    temporary_path = target.name
+                    json.dump(entries, target, indent=2)
+                    target.flush()
+                    os.fsync(target.fileno())
+                os.replace(temporary_path, self.path)
+            finally:
+                if temporary_path and os.path.exists(temporary_path):
+                    os.remove(temporary_path)
+        print(f"Model error recorded in: {self.path}")
+
+
+def get_batch_errors(batch_id, api_url):
+    """Retrieves the server's error details, which batch status omits."""
+    try:
+        response = requests.get(f"{api_url}/queue/default/list_all", timeout=10)
+        response.raise_for_status()
+        items = response.json()
+        if not isinstance(items, list):
+            raise ValueError("Expected a list of queue items")
+        errors = [
+            {key: item.get(key) for key in (
+                "item_id", "session_id", "error_type", "error_message", "error_traceback"
+            )}
+            for item in items
+            if item.get("batch_id") == batch_id and item.get("status") == "failed"
+        ]
+        if errors:
+            for error in errors:
+                print(
+                    f"{Fore.RED}Batch {batch_id}, item {error['item_id']}: "
+                    f"{error['error_type']}: {error['error_message']}{Style.RESET_ALL}"
+                )
+            return {"job_errors": errors}
+        message = f"No failed queue item details available for batch {batch_id}"
+    except (requests.RequestException, ValueError, TypeError, AttributeError) as exc:
+        message = f"Could not retrieve error details for batch {batch_id}: {exc}"
+    print(f"{Fore.YELLOW}{message}{Style.RESET_ALL}")
+    return {"error_details_unavailable": message}
 
 # Schema describing every editable config option exposed by the web UI form.
 # Adding a new field here is all that is needed to surface it in the form and
@@ -40,10 +111,14 @@ CONFIG_FIELDS = [
      "help": "Directory where benchmark result JSON files are written."},
     {"key": "base_filter", "label": "Base Model Filter", "type": "text", "value_type": "str",
      "help": "Only benchmark models of this base type (e.g. sdxl, sd-1). Blank = all."},
+    {"key": "use_all_models", "label": "Use All Models", "type": "checkbox", "value_type": "bool",
+     "default": False,
+     "help": "Use every model matching the base filter, ignoring Max Models and Randomize Models. Off by default."},
     {"key": "max_models", "label": "Max Models", "type": "number", "value_type": "int",
-     "help": "Maximum number of models to benchmark. Blank or 0 = all."},
+     "help": "Maximum number of models to benchmark when Use All Models is off. Blank or 0 = all."},
     {"key": "randomize_models", "label": "Randomize Models", "type": "checkbox", "value_type": "bool",
-     "help": "Randomly select models instead of taking the first N."},
+     "default": True,
+     "help": "Randomly select models instead of taking the first N when Use All Models is off. On by default."},
     {"key": "iterations", "label": "Iterations per Model", "type": "number", "value_type": "int",
      "help": "How many times each model is tested."},
     {"key": "width", "label": "Width", "type": "number", "value_type": "int", "help": "Image width in pixels."},
@@ -200,7 +275,7 @@ def get_vae_info(target_name, api_url):
         return None
 
 
-def queue_to_invoke(prompt, model_info, cfg_params, vae_info=None):
+def queue_to_invoke(prompt, model_info, cfg_params, vae_info=None, on_error=None):
     """Submits a modular graph to Invoke AI to generate an image."""
     seed = cfg_params.get('seed')
     if seed is None:
@@ -283,13 +358,23 @@ def queue_to_invoke(prompt, model_info, cfg_params, vae_info=None):
             return batch_id
         else:
             print(f"{Fore.RED}❌ Failed: {res.status_code} - {res.text}{Style.RESET_ALL}")
-            return None
+            error = {
+                "stage": "enqueue", "status": "error",
+                "http_status": res.status_code, "error_message": res.text,
+            }
     except Exception as e:
         print(f"{Fore.RED}❌ Error queueing job: {e}{Style.RESET_ALL}")
-        return None
+        error = {
+            "stage": "enqueue", "status": "error",
+            "error_type": type(e).__name__, "error_message": str(e),
+            "error_traceback": traceback.format_exc(),
+        }
+    if on_error:
+        on_error(error)
+    return None
 
 
-def monitor_queue(batch_ids, api_url, batch_timeout=600, max_retries=3):
+def monitor_queue(batch_ids, api_url, batch_timeout=600, max_retries=3, on_error=None):
     """Polls the Invoke AI Queue API to track batch completion status with timing.
     
     Args:
@@ -297,6 +382,7 @@ def monitor_queue(batch_ids, api_url, batch_timeout=600, max_retries=3):
         api_url: InvokeAI API base URL
         batch_timeout: Maximum seconds to wait for a single batch (default: 600s/10min)
         max_retries: Maximum consecutive errors before skipping a batch (default: 3)
+        on_error: Optional callback receiving batch ID and error details.
     
     Returns:
         dict: Mapping of batch_id to completion data (status, elapsed, completed, errors, canceled)
@@ -331,10 +417,16 @@ def monitor_queue(batch_ids, api_url, batch_timeout=600, max_retries=3):
                 }
                 completed_batches[b_id] = completion_data
                 del pending_batches[b_id]
+                if on_error:
+                    on_error(b_id, {
+                        "stage": "monitor", **completion_data,
+                        "error_message": f"Batch exceeded timeout of {batch_timeout}s",
+                    })
                 continue
             
             url = f"{api_url}/queue/default/b/{b_id}/status"
 
+            poll_error = None
             try:
                 response = requests.get(url, timeout=10)
                 
@@ -350,55 +442,16 @@ def monitor_queue(batch_ids, api_url, batch_timeout=600, max_retries=3):
                     canceled  = data.get('canceled', 0)
                     in_progress = data.get('in_progress', 0)
                     pending = data.get('pending', 0)
+                    waiting = data.get('waiting', 0)
                     failed = data.get('failed', 0)
-                    
-                    # Check for batch-level status that might indicate failure
-                    batch_status = data.get('status', '').lower()
                     
                     # Log unexpected conditions for debugging
                     accounted = completed + errors + canceled + failed
-                    if accounted < total and (in_progress + pending == 0):
+                    if accounted < total and (in_progress + pending + waiting == 0):
                         print(f"{Fore.CYAN} 🔍 Debug - Batch {b_id}: {completed}/{total} done, "
                               f"{errors} errors, {failed} failed, {canceled} canceled, "
                               f"{in_progress} in_progress, {pending} pending - "
                               f"Missing: {total - accounted} items{Style.RESET_ALL}")
-                    
-                    # Track if we've seen this exact state before (for stuck detection)
-                    state_key = f"{completed}_{errors}_{canceled}_{in_progress}_{pending}_{failed}"
-                    if "last_state" not in batch_data:
-                        batch_data["last_state"] = state_key
-                        batch_data["last_state_time"] = current_time
-                        batch_data["stuck_count"] = 0
-                    elif batch_data["last_state"] == state_key:
-                        # Same state - check if we've been stuck too long
-                        time_in_state = current_time - batch_data["last_state_time"]
-                        if time_in_state > 60:  # 60 seconds with no change
-                            batch_data["stuck_count"] += 1
-                            if batch_data["stuck_count"] >= 3:  # 3 checks = ~6 seconds total stuck time
-                                print(f"{Fore.YELLOW} ⚠️ Batch {b_id} appears stuck (no progress for {time_in_state:.0f}s). "
-                                      f"Status: {completed}/{total} completed, {errors} errors, {canceled} canceled, "
-                                      f"{in_progress} in_progress, {pending} pending, {failed} failed{Style.RESET_ALL}")
-                                
-                                # Consider any incomplete items as errors if stuck
-                                effective_errors = errors + failed + in_progress + pending
-                                elapsed = current_time - batch_data["start_time"]
-                                
-                                completion_data = {
-                                    "end_time": current_time,
-                                    "elapsed": elapsed,
-                                    "completed": completed,
-                                    "errors": effective_errors,
-                                    "canceled": canceled,
-                                    "status": "stuck"
-                                }
-                                completed_batches[b_id] = completion_data
-                                del pending_batches[b_id]
-                                continue
-                    else:
-                        # State changed - reset stuck tracking
-                        batch_data["last_state"] = state_key
-                        batch_data["last_state_time"] = current_time
-                        batch_data["stuck_count"] = 0
                     
                     # Include 'failed' in the completion check
                     # Done when every item is accounted for
@@ -459,6 +512,10 @@ def monitor_queue(batch_ids, api_url, batch_timeout=600, max_retries=3):
 
                 else:
                     batch_data["error_count"] += 1
+                    poll_error = {
+                        "http_status": response.status_code,
+                        "error_message": response.text,
+                    }
                     print(f"{Fore.YELLOW} ⚠️ Could not get status for {b_id}: {response.status_code} "
                           f"(attempt {batch_data['error_count']}/{max_retries}){Style.RESET_ALL}")
                     
@@ -475,8 +532,12 @@ def monitor_queue(batch_ids, api_url, batch_timeout=600, max_retries=3):
                         completed_batches[b_id] = completion_data
                         del pending_batches[b_id]
 
-            except requests.exceptions.Timeout:
+            except requests.exceptions.Timeout as exc:
                 batch_data["error_count"] += 1
+                poll_error = {
+                    "error_type": type(exc).__name__,
+                    "error_message": str(exc) or "Queue status request timed out",
+                }
                 print(f"{Fore.YELLOW} ⚠️ Timeout checking batch {b_id} "
                       f"(attempt {batch_data['error_count']}/{max_retries}){Style.RESET_ALL}")
                 
@@ -495,6 +556,10 @@ def monitor_queue(batch_ids, api_url, batch_timeout=600, max_retries=3):
                     
             except Exception as e:
                 batch_data["error_count"] += 1
+                poll_error = {
+                    "error_type": type(e).__name__, "error_message": str(e),
+                    "error_traceback": traceback.format_exc(),
+                }
                 print(f"{Fore.RED} ❌ Connection error checking batch {b_id}: {e} "
                       f"(attempt {batch_data['error_count']}/{max_retries}){Style.RESET_ALL}")
                 
@@ -510,6 +575,26 @@ def monitor_queue(batch_ids, api_url, batch_timeout=600, max_retries=3):
                     }
                     completed_batches[b_id] = completion_data
                     del pending_batches[b_id]
+            finally:
+                result = completed_batches.get(b_id)
+                if result and result.get("errors", 0) > 0 and result["status"] in (
+                    "failed", "completed_with_issues"
+                ):
+                    result.update(get_batch_errors(b_id, api_url))
+                if on_error and (
+                    poll_error or (result and result["status"] != "completed")
+                ):
+                    details = {
+                        "stage": "monitor",
+                        "status": "retrying",
+                        "error_message": f"Batch {b_id} monitoring failed",
+                    }
+                    if result:
+                        details.update(result)
+                        details["error_message"] = f"Batch ended with status: {result['status']}"
+                    if poll_error:
+                        details.update(poll_error)
+                    on_error(b_id, details)
 
         if pending_batches:
             time.sleep(2)  # Poll every 2 seconds
@@ -557,6 +642,8 @@ def execute_benchmark(config, output_file=None):
     # Resolve selection parameters from config (overrides already merged in)
     base_filter = config.get('base_filter')
     max_models = config.get('max_models')
+    use_all_models = config.get('use_all_models', False)
+    randomize_models = config.get('randomize_models', True)
     iterations = config.get('iterations', 1)
 
     # Fetch all available models
@@ -566,16 +653,15 @@ def execute_benchmark(config, output_file=None):
         print(f"{Fore.RED}❌ No models found. Check your InvokeAI connection.{Style.RESET_ALL}")
         return
 
-    # Randomize models if configured
-    randomize_models = config.get('randomize_models', False)
-    if randomize_models:
-        random.shuffle(all_models)
-        print(f" -> Models randomized for selection")
-
-    # Limit number of models if specified
-    if max_models and max_models > 0:
-        all_models = all_models[:max_models]
-        print(f" -> Limited to {len(all_models)} models")
+    if use_all_models:
+        print(f" -> Using all {len(all_models)} matching models")
+    else:
+        if randomize_models:
+            random.shuffle(all_models)
+            print(f" -> Models randomized for selection")
+        if max_models and max_models > 0:
+            all_models = all_models[:max_models]
+            print(f" -> Limited to {len(all_models)} models")
 
     # Look up VAE override (if configured)
     vae_override_name = config.get('vae_override', '').strip()
@@ -601,13 +687,26 @@ def execute_benchmark(config, output_file=None):
     # Queue jobs for each model
     benchmark_start = time.time()
     batch_info = []
+    error_log = ModelErrorLog(MODEL_ERRORS_FILE)
+    run_id = datetime.now().astimezone().isoformat()
     
     for idx, model_info in enumerate(all_models, 1):
         model_name = model_info['name']
         print(f"\n{Fore.BLUE}[{idx}/{len(all_models)}] Queuing: {model_name}{Style.RESET_ALL}")
         
         for iteration in range(iterations):
-            batch_id = queue_to_invoke(prompt, model_info, cfg_params, vae_info)
+            context = {
+                "run_id": run_id,
+                "model_name": model_name,
+                "model_key": model_info['key'],
+                "model_base": model_info['base'],
+                "iteration": iteration + 1,
+                "batch_id": None,
+            }
+            batch_id = queue_to_invoke(
+                prompt, model_info, cfg_params, vae_info,
+                on_error=lambda details, context=context: error_log.record(context, details),
+            )
             if batch_id:
                 batch_info.append({
                     "batch_id": batch_id,
@@ -631,9 +730,19 @@ def execute_benchmark(config, output_file=None):
     # Get timeout configuration from config (default 600s = 10 minutes)
     batch_timeout = config.get('batch_timeout', 600)
     max_retries = config.get('max_retries', 3)
+
+    batches_by_id = {batch["batch_id"]: batch for batch in batch_info}
+
+    def record_batch_error(batch_id, details):
+        error_log.record(
+            {"run_id": run_id, **batches_by_id[batch_id]}, details
+        )
     
     try:
-        batch_results = monitor_queue(batch_ids, invoke_ai_api, batch_timeout=batch_timeout, max_retries=max_retries)
+        batch_results = monitor_queue(
+            batch_ids, invoke_ai_api, batch_timeout=batch_timeout,
+            max_retries=max_retries, on_error=record_batch_error,
+        )
     except KeyboardInterrupt:
         print(f"\n{Fore.YELLOW}⚠️ Monitoring interrupted by user. Jobs will continue in InvokeAI.{Style.RESET_ALL}")
         print(f"{Fore.YELLOW}You can check their status in the InvokeAI queue panel.{Style.RESET_ALL}")
@@ -674,6 +783,8 @@ def execute_benchmark(config, output_file=None):
             "seed": cfg_params.get('seed'),
             "base_filter": base_filter,
             "max_models": max_models,
+            "use_all_models": use_all_models,
+            "randomize_models": randomize_models,
             "iterations": iterations
         },
         "total_models": len(all_models),
@@ -854,205 +965,6 @@ class BrainstormServer:
             self.status.finish(error=error)
 
 
-# HTML/CSS/JS for the config form and live status panel. Kept self-contained so
-# the tool has no extra static-file dependencies.
-_PAGE_HTML = """<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Brainstorm InvokeAI</title>
-<style>
-  :root {
-    --bg: #0f1115; --panel: #181b22; --panel2: #1f2430; --border: #2a3140;
-    --text: #e6e9ef; --muted: #9aa4b2; --accent: #6d8bff; --accent2: #4f6ef7;
-    --ok: #3fb950; --err: #f85149; --run: #d29922;
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); color: var(--text); }
-  header { padding: 18px 24px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 12px; }
-  header h1 { font-size: 18px; margin: 0; font-weight: 600; }
-  header .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); }
-  .layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; padding: 20px 24px; align-items: start; }
-  @media (max-width: 900px) { .layout { grid-template-columns: 1fr; } }
-  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
-  .card h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); margin: 0; padding: 14px 18px; border-bottom: 1px solid var(--border); }
-  .card-body { padding: 18px; }
-  .field { margin-bottom: 16px; }
-  .field label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 5px; }
-  .field .help { font-size: 11px; color: var(--muted); margin-top: 4px; }
-  .section-head { font-size: 12px; text-transform: uppercase; letter-spacing: .6px; color: var(--accent);
-    font-weight: 700; margin: 22px 0 14px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
-  .section-head:first-child { margin-top: 0; }
-  input[type=text], input[type=number], textarea, select {
-    width: 100%; background: var(--panel2); border: 1px solid var(--border); color: var(--text);
-    border-radius: 8px; padding: 9px 11px; font-size: 13px; font-family: inherit; outline: none;
-  }
-  input:focus, textarea:focus { border-color: var(--accent); }
-  textarea { resize: vertical; min-height: 64px; }
-  .switch { display: flex; align-items: center; gap: 10px; }
-  .switch input { width: 18px; height: 18px; accent-color: var(--accent2); }
-  .actions { display: flex; gap: 10px; padding: 16px 18px; border-bottom: 1px solid var(--border); background: var(--panel); }
-  button { border: none; border-radius: 8px; padding: 10px 18px; font-size: 13px; font-weight: 600; cursor: pointer; transition: .15s; }
-  button:disabled { opacity: .5; cursor: not-allowed; }
-  .btn-run { background: var(--accent2); color: #fff; }
-  .btn-run:hover:not(:disabled) { background: var(--accent); }
-  .btn-save { background: var(--panel2); color: var(--text); border: 1px solid var(--border); }
-  .btn-save:hover:not(:disabled) { border-color: var(--accent); }
-  .status-bar { display: flex; align-items: center; gap: 10px; padding: 12px 18px; border-bottom: 1px solid var(--border); font-size: 13px; }
-  .badge { padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }
-  .badge.idle { background: #2a3140; color: var(--muted); }
-  .badge.running { background: rgba(210,153,34,.15); color: var(--run); }
-  .badge.completed { background: rgba(63,185,80,.15); color: var(--ok); }
-  .badge.error { background: rgba(248,81,73,.15); color: var(--err); }
-  #log { font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; line-height: 1.5; padding: 14px 18px;
-    height: 60vh; overflow-y: auto; white-space: pre-wrap; word-break: break-word; }
-  #log .line { color: var(--text); }
-  .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--panel2);
-    border: 1px solid var(--border); color: var(--text); padding: 10px 18px; border-radius: 8px; opacity: 0;
-    transition: opacity .25s; pointer-events: none; }
-  .toast.show { opacity: 1; }
-</style>
-</head>
-<body>
-<header>
-  <span class="dot"></span>
-  <h1>Brainstorm InvokeAI &mdash; Control Panel</h1>
-</header>
-<div class="layout">
-  <div class="card">
-    <h2>Configuration</h2>
-    <div class="card-body" id="form"></div>
-  </div>
-  <div class="card">
-    <h2>Run Status</h2>
-    <div class="actions">
-      <button class="btn-save" id="saveBtn">Save</button>
-      <button class="btn-run" id="runBtn">Save &amp; Run Brainstorm</button>
-    </div>
-    <div class="status-bar">
-      <span id="badge" class="badge idle">idle</span>
-      <span id="elapsed" class="muted"></span>
-    </div>
-    <div id="log"></div>
-  </div>
-</div>
-<div class="toast" id="toast"></div>
-<script>
-let schema = [];
-let polling = null;
-let logCount = 0;
-
-async function init() {
-  schema = await (await fetch('/api/schema')).json();
-  const cfg = await (await fetch('/api/config')).json();
-  buildForm(schema, cfg);
-  document.getElementById('saveBtn').onclick = () => save(false);
-  document.getElementById('runBtn').onclick = () => save(true);
-  pollStatus();
-}
-
-function buildForm(fields, cfg) {
-  const form = document.getElementById('form');
-  form.innerHTML = '';
-  for (const f of fields) {
-    if (f.section) {
-      const head = document.createElement('div');
-      head.className = 'section-head';
-      head.textContent = f.section;
-      form.appendChild(head);
-    }
-    const wrap = document.createElement('div');
-    wrap.className = 'field';
-    const val = cfg[f.key];
-    if (f.type === 'checkbox') {
-      wrap.innerHTML = `<div class="switch"><input type="checkbox" id="f_${f.key}" ${val ? 'checked' : ''}>
-        <label for="f_${f.key}" style="margin:0">${f.label}</label></div>`;
-    } else {
-      const safe = (val === null || val === undefined) ? '' : String(val);
-      let input;
-      if (f.type === 'textarea') {
-        input = `<textarea id="f_${f.key}">${escapeHtml(safe)}</textarea>`;
-      } else if (f.type === 'number') {
-        input = `<input type="number" id="f_${f.key}" value="${escapeHtml(safe)}" ${f.step ? `step="${f.step}"` : ''}>`;
-      } else {
-        input = `<input type="text" id="f_${f.key}" value="${escapeHtml(safe)}">`;
-      }
-      wrap.innerHTML = `<label for="f_${f.key}">${f.label}</label>${input}`;
-    }
-    if (f.help) {
-      const h = document.createElement('div');
-      h.className = 'help';
-      h.textContent = f.help;
-      wrap.appendChild(h);
-    }
-    form.appendChild(wrap);
-  }
-}
-
-function escapeHtml(s) {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}
-
-function collect() {
-  const data = {};
-  for (const f of schema) {
-    const el = document.getElementById('f_' + f.key);
-    data[f.key] = f.type === 'checkbox' ? el.checked : el.value;
-  }
-  return data;
-}
-
-async function save(thenRun) {
-  const endpoint = thenRun ? '/api/run' : '/api/config';
-  const res = await fetch(endpoint, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(collect())
-  });
-  const out = await res.json();
-  if (!res.ok || out.error) { toast(out.error || 'Request failed'); return; }
-  toast(thenRun ? 'Saved — benchmark started' : 'Configuration saved');
-  if (thenRun) { logCount = 0; document.getElementById('log').innerHTML = ''; pollStatus(); }
-}
-
-async function pollStatus() {
-  if (polling) clearInterval(polling);
-  const tick = async () => {
-    const res = await fetch('/api/status?since=' + logCount);
-    const s = await res.json();
-    const log = document.getElementById('log');
-    for (const line of s.lines) {
-      const div = document.createElement('div');
-      div.className = 'line';
-      div.textContent = line;
-      log.appendChild(div);
-    }
-    if (s.lines.length) log.scrollTop = log.scrollHeight;
-    logCount = s.total_lines;
-    const badge = document.getElementById('badge');
-    badge.className = 'badge ' + s.state;
-    badge.textContent = s.state;
-    document.getElementById('elapsed').textContent = s.started_at ? Math.round(s.elapsed) + 's' : '';
-    document.getElementById('runBtn').disabled = (s.state === 'running');
-    if (s.state !== 'running') { clearInterval(polling); polling = null; }
-  };
-  await tick();
-  if (!polling) polling = setInterval(tick, 1000);
-}
-
-let toastTimer = null;
-function toast(msg) {
-  const t = document.getElementById('toast');
-  t.textContent = msg;
-  t.classList.add('show');
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.remove('show'), 2500);
-}
-
-init();
-</script>
-</body>
-</html>"""
 
 
 def _make_handler(server):
@@ -1080,7 +992,8 @@ def _make_handler(server):
         def do_GET(self):
             route = urlparse(self.path)
             if route.path == '/':
-                body = _PAGE_HTML.encode('utf-8')
+                with open(PAGE_TEMPLATE_FILE, 'r', encoding='utf-8') as template_file:
+                    body = template_file.read().encode('utf-8')
                 self.send_response(200)
                 self.send_header('Content-Type', 'text/html; charset=utf-8')
                 self.send_header('Content-Length', str(len(body)))

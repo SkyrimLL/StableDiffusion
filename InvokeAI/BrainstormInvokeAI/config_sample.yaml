@@ -20,11 +20,15 @@ logs_path: "./logs"
 # Leave blank or comment out to benchmark all models
 base_filter: "sdxl"
 
-# Maximum number of models to benchmark
+# Use all models matching base_filter, ignoring max_models and randomize_models
+# Default false: use the random selection settings below
+use_all_models: false
+
+# Maximum number of models to benchmark when use_all_models is false
 # Leave blank or set to 0 to benchmark all available models
 max_models: 15
 
-# Randomize model selection
+# Randomize model selection when use_all_models is false (default: true)
 # When true, randomly selects max_models from available models
 # When false, selects the first max_models in the list
 randomize_models: true
