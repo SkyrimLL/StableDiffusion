@@ -11,3 +11,4 @@ ram: 20.0
 vram: 20.0
 pytorch_cuda_alloc_conf: backend:cudaMallocAsync
 device: cuda
+multiuser: true

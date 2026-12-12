@@ -14,28 +14,24 @@ import shutil
 import json
 import filecmp
 
-import pandas as pd
-
-import PIL
-import PIL.ImageOps
-import PIL.PngImagePlugin 
-
 from tqdm import tqdm
 
 from datetime import datetime, date 
 import time
 from time import sleep
 
+from _archive_layout import ArchiveLayout
+
 
 
 def process_invokedb_backup():
-    sync_boards = False
-    catalog_images_data = []
-    catalog_images_data_from_config = []
+    catalog_data = {}
 
     try:
         with open("invokedb_manifest.json", 'r') as config_file:
             invokedb_list = json.load(config_file)
+
+        layout = ArchiveLayout.from_manifest(invokedb_list)
 
         for invokedb in invokedb_list["invokedb_list"]:
             TIMESTAMP_STRING = datetime.now().strftime("%Y%m%dT%H%M%SZ")
@@ -46,29 +42,38 @@ def process_invokedb_backup():
             db_mapper.connect()
             db_mapper.backup(TIMESTAMP_STRING)
 
-            if "sync_boards" in invokedb:
-                if invokedb["sync_boards"]:
-                    sync_boards = True
-                    
-            if sync_boards:   
-                print(">> SYNC STARTED: ")   
-                sync_boards_archive_to_db(db_mapper, invokedb_list["target_path"],invokedb_list["boards_folder_name"], invokedb)
-                sync_sessions_archive_to_db(db_mapper, invokedb_list["target_path"],invokedb_list["sessions_folder_name"], invokedb)
-                print(">> SYNC COMPLETE: Backup and empty your Archive folder to avoid duplicates. Run script again with sync_boards set to False in manifest.")
-            else:
-                print(">> BACKUP STARTED: ") 
-                # repair_image_dates_db(db_mapper)
-                backup_images(db_mapper, invokedb["source_path"], invokedb_list["target_path"], invokedb_list["sessions_folder_name"], invokedb_list["boards_folder_name"], invokedb["full_update"])
-                catalog_images_data_from_config = get_images_catalog(db_mapper, invokedb["source_path"], invokedb_list["target_path"], invokedb_list["sessions_folder_name"], invokedb_list["boards_folder_name"])
-                catalog_images_data.extend(catalog_images_data_from_config)
-                print(">> BACKUP COMPLETE: ") 
+            print(">> BACKUP STARTED: ") 
+            # repair_image_dates_db(db_mapper)
+            for spec, media_source_path in get_media_sources(db_mapper, invokedb):
+                backup_media(db_mapper, spec, media_source_path, layout, invokedb["full_update"])
+                media_catalog = get_media_catalog(db_mapper, spec, layout)
+                catalog_data.setdefault(spec.label, []).extend(media_catalog)
+            print(">> BACKUP COMPLETE: ") 
             
             db_mapper.disconnect()
 
-        return invokedb_list["target_path"], catalog_images_data
+        return invokedb_list["target_path"], catalog_data
 
     except Exception as e:
         print(f">> Error in process_invokedb_backup: {e}")   
+
+
+def get_media_sources(db_mapper, invokedb):
+    """Return (table spec, source folder) pairs for every media type supported by this database."""
+    media_sources = [(inv.IMAGE_TABLE_SPEC, invokedb["source_path"])]
+
+    # Videos were introduced in InvokeAI 7.0; older databases have no videos table
+    if db_mapper.has_table(inv.VIDEO_TABLE_SPEC.table):
+        video_source_path = invokedb.get("video_source_path") or default_video_source_path(invokedb["source_path"])
+        media_sources.append((inv.VIDEO_TABLE_SPEC, video_source_path))
+
+    return media_sources
+
+
+def default_video_source_path(image_source_path):
+    """InvokeAI stores videos in a 'videos' folder next to the 'images' folder."""
+    invoke_root = os.path.dirname(os.path.normpath(image_source_path))
+    return os.path.join(invoke_root, "videos")
   
 
 def copy_if_new(source_file, target_file):
@@ -92,10 +97,11 @@ def copy_if_new(source_file, target_file):
     return copyfileflag 
 
 
-def backup_images(db_mapper, source_path, target_path, sessions_folder, boards_folder, full_update):
-    print(":: Backing up new or updated images")
+def backup_media(db_mapper, spec, source_path, layout, full_update):
+    print(f":: Backing up new or updated {spec.label}")
 
-    catalog_filename = os.path.join(target_path, "images_catalog.json")
+    catalog_filename = os.path.join(layout.target_path, "images_catalog.json")
+    last_catalog_update_string = None
 
     try:
         last_catalog_update = time.strftime('%Y-%m-%d',  time.gmtime(os.path.getmtime(catalog_filename)) )
@@ -104,92 +110,40 @@ def backup_images(db_mapper, source_path, target_path, sessions_folder, boards_f
     except:
         print(":: Last image catalog not found")
         full_update = True
-    
-    # print("created: %s" % time.ctime(os.path.getctime(catalog_filename)))
  
-    if not full_update: 
-        db_mapper.cursor.execute(f"""SELECT im.image_name, im.image_category, im.created_at, im.metadata, b.board_name   
-        FROM images im
-        LEFT OUTER JOIN board_images bi  
-        ON bi.image_name = im.image_name  
-        LEFT OUTER JOIN boards b  
-        ON b.board_id  = bi.board_id
-        WHERE ((im.created_at >= '{last_catalog_update_string}') or (im.updated_at >= '{last_catalog_update_string}')) and (im.is_intermediate=0)
-        """)
-    else:
-        db_mapper.cursor.execute("""SELECT im.image_name, im.image_category, im.created_at, im.metadata, b.board_name   
-        FROM images im
-        LEFT OUTER JOIN board_images bi  
-        ON bi.image_name = im.image_name  
-        LEFT OUTER JOIN boards b  
-        ON b.board_id  = bi.board_id
-        WHERE (im.is_intermediate=0)
-        """)
-    
-    # Fetch all rows from the result set
-    images = db_mapper.cursor.fetchall() 
+    since_date = None if full_update else last_catalog_update_string
+    media_records = db_mapper.get_media_records(spec, since_date=since_date)
 
-    # Create target folders if they don't exist
     processed_files_count = 0
-    pbar = tqdm(total=len(images)) 
+    pbar = tqdm(total=len(media_records)) 
 
-    for image in images: 
+    for record in media_records: 
         pbar.update(1)
 
-        image_name, image_category, created_at, metadata, board_name = image
-
-        # print(":: Get image fom DB")
-        # print(image_name)
-        # print(created_at)
-        # print(board_name)
- 
-        created_at = created_at[:10] # Only keep the day no matter the time format
-        date_format = '%Y-%m-%d'
-        date_obj = datetime.strptime(created_at, date_format)
- 
-        date_time_string = date_obj.strftime("%Y-%m-%d")
-
-        if board_name:
-            category_folder = os.path.join(target_path, boards_folder)
-            category_folder = os.path.join(category_folder, board_name)
-            if image_category != "general":
-                category_folder = os.path.join(category_folder, image_category)
-        else:
-            category_folder = target_path
-
-        date_folder = os.path.join(target_path, sessions_folder)
-        date_folder = os.path.join(date_folder, date_time_string)
-        if image_category != "general":
-            date_folder = os.path.join(date_folder, image_category)
+        board_folder = layout.board_folder(record)
+        date_folder = layout.session_folder(record)
 
         # Create folders if needed
-        if board_name:
-            os.makedirs(category_folder, exist_ok=True)
+        if board_folder:
+            os.makedirs(board_folder, exist_ok=True)
 
         os.makedirs(date_folder, exist_ok=True)
 
-        # Construct the source path
-        source_file_path = os.path.join(source_path, image_name)
-
-        # Construct the destination paths for copying
-        category_destination = os.path.join(category_folder, image_name)
-        date_destination = os.path.join(date_folder, image_name)
+        source_file_path = os.path.join(source_path, record.subfolder, record.name)
+        date_destination = os.path.join(date_folder, record.name)
 
         is_file_processed = False 
 
         try:
-            if board_name:
-                # Copy the image file to the category folder
-                if copy_if_new(source_file_path, category_destination):
-                    shutil.copy2(source_file_path, category_destination)
+            if board_folder:
+                board_destination = os.path.join(board_folder, record.name)
+                if copy_if_new(source_file_path, board_destination):
+                    shutil.copy2(source_file_path, board_destination)
                     is_file_processed = True
-                    # print(f"Image '{image_name}' copied successfully to '{category_destination}'")
 
-            # Copy the image file to the date folder
             if copy_if_new(source_file_path, date_destination):
                 shutil.copy2(source_file_path, date_destination)
                 is_file_processed = True
-                # print(f"Image '{image_name}' copied successfully to '{date_destination}'")
 
             if is_file_processed:
                 processed_files_count += 1
@@ -201,84 +155,40 @@ def backup_images(db_mapper, source_path, target_path, sessions_folder, boards_f
 
     pbar.close()
 
-    print(f":: Number of files backed up: {processed_files_count}") 
+    print(f":: Number of {spec.label} backed up: {processed_files_count}") 
 
 
-def get_images_catalog(db_mapper, source_path, target_path, sessions_folder, boards_folder):
-    print(":: Generating full image catalog")
+def get_media_catalog(db_mapper, spec, layout):
+    print(f":: Generating full {spec.label} catalog")
  
-    db_mapper.cursor.execute("""SELECT im.image_name, im.image_category, im.created_at, im.metadata, b.board_name   
-FROM images im
-LEFT OUTER JOIN board_images bi  
-ON bi.image_name = im.image_name  
-LEFT OUTER JOIN boards b  
-ON b.board_id  = bi.board_id""")
-    
-    # Fetch all rows from the result set
-    images = db_mapper.cursor.fetchall()
-    images_data = []
+    media_records = db_mapper.get_media_records(spec, include_intermediate=True)
+    media_data = []
 
-    # Create target folders if they don't exist
-    processed_files_count = 0
-    pbar = tqdm(total=len(images)) 
+    pbar = tqdm(total=len(media_records)) 
 
-    for image in images: 
+    for record in media_records: 
         pbar.update(1)
 
-        image_name, image_category, created_at, metadata, board_name = image
+        board_folder = layout.board_folder(record) or layout.target_path
+        date_folder = layout.session_folder(record)
 
-        # print(":: Get image fom DB")
-        # print(image_name)
-        # print(created_at)
-        # print(board_name)
- 
-        created_at = created_at[:10] # Only keep the day no matter the time format
-        date_format = '%Y-%m-%d'
-        date_obj = datetime.strptime(created_at, date_format)
- 
-        date_time_string = date_obj.strftime("%Y-%m-%d")
-
-        if board_name:
-            category_folder = os.path.join(target_path, boards_folder)
-            category_folder = os.path.join(category_folder, board_name)
-            if image_category != "general":
-                category_folder = os.path.join(category_folder, image_category)
-        else:
-            category_folder = target_path
-
-        date_folder = os.path.join(target_path, sessions_folder)
-        date_folder = os.path.join(date_folder, date_time_string)
-        if image_category != "general":
-            date_folder = os.path.join(date_folder, image_category)
-
-        # Construct the source path
-        source_file_path = os.path.join(source_path, image_name)
-
-        # Construct the destination paths for copying
-        category_destination = os.path.join(category_folder, image_name)
-        date_destination = os.path.join(date_folder, image_name)
-
-        # Prepare image catalog item
-        if not metadata:
-            metadata = "{}"
-        
-        this_image_data = {
-            "name": image_name,
-            "board": board_name,
-            "session_file_path": date_destination,
-            "board_file_path": category_destination,
-            "type": image_category,
-            "metadata": json.loads(metadata)
-        }
-        images_data.append(this_image_data)
+        media_data.append({
+            "name": record.name,
+            "project": record.project_name,
+            "board": record.board_name,
+            "session_file_path": os.path.join(date_folder, record.name),
+            "board_file_path": os.path.join(board_folder, record.name),
+            "type": record.category,
+            "metadata": json.loads(record.metadata or "{}")
+        })
 
     pbar.close()
   
-    return images_data
+    return media_data
 
 
-def save_image_catalog(target_path, catalog_images_data):
-    catalog_data = {"last_updated": datetime.today().strftime('%Y-%m-%d'), "images": catalog_images_data} 
+def save_image_catalog(target_path, media_catalogs):
+    catalog_data = {"last_updated": datetime.today().strftime('%Y-%m-%d'), "images": media_catalogs.get("images", []), "videos": media_catalogs.get("videos", [])} 
     catalog_filename = os.path.join(target_path, "images_catalog.json")
 
     print(f">> Updating images catalog: {catalog_filename}")
@@ -290,157 +200,6 @@ def save_image_catalog(target_path, catalog_images_data):
  
     except Exception as e:
         print(f">> Error updating catalog: {catalog_filename}: {e}")
-
-
-def sync_boards_archive_to_db(db_mapper, input_dir, boards_folder_name, _invokedb):
-    print(f">> Synchronizing BOARDS archive to current database") 
-    db_file = _invokedb["db_file"]
-    img_dir = _invokedb["source_path"] 
-    thumbnail_dir = _invokedb["thumbnail_path"] 
-
-    # For each image in Recursively scanned BOARDS target path
-    totalfilecount = 0
-    skipped_images_count = 0
-    pattern = "*.png"
-    regexpattern = fnmatch.translate(pattern)
-    prog = re.compile(regexpattern) 
-
-    for (root, dirs, files) in os.walk(os.path.join(input_dir,boards_folder_name)):
-
-        filecount = 0 
-        pbar = tqdm(total=len(files)) 
-        path, folder_name = os.path.split(root)
-        pbar.set_description("Processing %s" % folder_name)
-
-        for image_name in files:
-            m = prog.match(image_name)
-            if m:
-                sleep(0.1)
-                pbar.update(1)
-                # Exclude some files
-                # print(f"{root} / {fn}")
-                filecount += 1
-                totalfilecount += 1
-
-                filepath = os.path.join(root, image_name)
-                img_info, png_width, png_height = inv.get_file_details(filepath)
-                image_metadata, destination_needs_meta_update = inv.get_image_metadata(filepath)
-                #   Get board name - If board doesn't exist in DB, create it
-                path, board_name = os.path.split(root)
-                # print(f"{board_name} / {image_name}")
-                board_id = db_mapper.get_board_id_with_create(board_name)
-                #   If image doesn't exist in DB
-
-                if db_mapper.does_image_exist(image_name):
-                    # print(">>>> IMAGE EXISTS - Skipping")
-                    skipped_images_count += 1
-                else: 
-                    # print(f">>>> NEW IMAGE: {board_name} / {image_name}")
-                    #   add it to DB and copy to invoke folder 
-                    # copy image to invoke folder
-                    if destination_needs_meta_update:
-                        # print("Updating metadata while copying...")
-                        inv.update_file_metadata_while_copying(
-                            filepath, os.path.join(img_dir, image_name), "invokeai_metadata", image_metadata 
-                        )
-                    else:
-                        # print("No metadata update necessary, copying only...")
-                        shutil.copy2(filepath, os.path.join(img_dir, image_name))
-                    
-                    # create thumbnail
-                    # print("Creating thumbnail...")
-                    thumbnail_path = os.path.join(thumbnail_dir, os.path.splitext(image_name)[0]) + ".webp"
-                    thumbnail_size = 256, 256
-                    with PIL.Image.open(filepath) as source_image:
-                        source_image.thumbnail(thumbnail_size)
-                        source_image.save(thumbnail_path, "webp")
-
-                    modified_time = datetime.fromtimestamp(os.path.getmtime(filepath))  
-                    # print("add_new_image_to_database")
-                    db_mapper.add_new_image_to_database(image_name, png_width, png_height, image_metadata , modified_time)
-                    # print("add_image_to_board")
-                    db_mapper.add_image_to_board(image_name, board_id)
-
-        pbar.close()
-    
-    print(f">>>> Skipped {skipped_images_count} images")
-
-
-def sync_sessions_archive_to_db(db_mapper, input_dir, sessions_folder_name, _invokedb):
-    print(f">> Synchronizing SESSIONS archive to current database") 
-    db_file = _invokedb["db_file"]
-    img_dir = _invokedb["source_path"] 
-    thumbnail_dir = _invokedb["thumbnail_path"] 
-
-    # For each image in Recursively scanned BOARDS target path
-    totalfilecount = 0
-    skipped_images_count = 0
-    pattern = "*.png"
-    regexpattern = fnmatch.translate(pattern)
-    prog = re.compile(regexpattern) 
-
-    for (root, dirs, files) in os.walk(os.path.join(input_dir,sessions_folder_name)):
-
-        filecount = 0 
-        pbar = tqdm(total=len(files)) 
-        path, folder_name = os.path.split(root)
-        pbar.set_description("Processing %s" % folder_name)
-
-        date_str = folder_name
-        date_format = '%Y-%m-%d'
-
-        date_obj = datetime.strptime(date_str, date_format)
-        modified_time = date_obj.strftime('%Y-%m-%d') 
-        
-        for image_name in files:
-            m = prog.match(image_name)
-            if m:
-                sleep(0.1)
-                pbar.update(1)
-
-                # Exclude some files
-                # print(f"{root} / {fn}")
-                filecount += 1
-                totalfilecount += 1
-
-                filepath = os.path.join(root, image_name)
-                img_info, png_width, png_height = inv.get_file_details(filepath)
-                image_metadata, destination_needs_meta_update = inv.get_image_metadata(filepath)
-
-                if db_mapper.does_image_exist(image_name):
-                    # print(">>>> IMAGE EXISTS - Skipping")
-                    # Update image with session folder name as modified time instead
-                    db_mapper.update_image_timestamp(image_name, modified_time)
-                    skipped_images_count += 1
-                else: 
-                    # print(f">>>> NEW IMAGE:  {image_name}")
-                    #   add it to DB and copy to invoke folder 
-                    # copy image to invoke folder
-                    if destination_needs_meta_update:
-                        # print("Updating metadata while copying...")
-                        inv.update_file_metadata_while_copying(
-                            filepath, os.path.join(img_dir, image_name), "invokeai_metadata", image_metadata 
-                        )
-                    else:
-                        # print("No metadata update necessary, copying only...")
-                        shutil.copy2(filepath, os.path.join(img_dir, image_name))
-                    
-                    # create thumbnail
-                    # print("Creating thumbnail...")
-                    thumbnail_path = os.path.join(thumbnail_dir, os.path.splitext(image_name)[0]) + ".webp"
-                    thumbnail_size = 256, 256
-                    with PIL.Image.open(filepath) as source_image:
-                        source_image.thumbnail(thumbnail_size)
-                        source_image.save(thumbnail_path, "webp")
-
-                    # modified_time = datetime.fromtimestamp(os.path.getmtime(filepath)) 
-                    # Use session folder name as modified time instead  
-                    # print("add_new_image_to_database")
-                    db_mapper.add_new_image_to_database(image_name, png_width, png_height, image_metadata , modified_time)
-
-        pbar.close()
-
-    print(f">>>> Skipped {skipped_images_count} images")
 
 
 def repair_image_dates_db(db_mapper):
@@ -492,18 +251,6 @@ def repair_image_dates_db(db_mapper):
     print(f">>>> Processed {processed_images_count} images. Total files: {totalfilecount}")
 
 
-def catalog_stat():
-    catalog_filename = os.path.join(invokedb_archive_target_path, "images_catalog.json")
-    # catalog_filename = "E:\\Documents\\GenerativeAI\\_InvokeAI-Archive\\images_catalog.json"
-    f_open = open(catalog_filename)
-    json_response = json.load(f_open)
-    catalog_df = pd.json_normalize(json_response["images"]) 
-    # print(catalog_df.head(1).transpose())
-    models_df = catalog_df["metadata.model.name"].value_counts()
-    print("Top 10 models:")
-    print(models_df.head(10)) 
-  
- 
 if __name__ == '__main__':
     # Backup images by date and boards (if any)
     # - Rename invokedb_manifest_sample.json file to invokedb_manifest.json
@@ -511,7 +258,5 @@ if __name__ == '__main__':
 
     # Save catalog to a JSON file  
 
-    invokedb_archive_target_path, catalog_images_data = process_invokedb_backup()
-    save_image_catalog(invokedb_archive_target_path, catalog_images_data)
-
-    # catalog_stat()
+    invokedb_archive_target_path, catalog_data = process_invokedb_backup()
+    save_image_catalog(invokedb_archive_target_path, catalog_data)

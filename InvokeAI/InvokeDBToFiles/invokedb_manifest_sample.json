@@ -2,6 +2,8 @@
     "target_path": "<Path to your local Invoke Archive folder>",
     "sessions_folder_name": "_SESSIONS", 
     "boards_folder_name":"_BOARDS",
+    "library_folder_name": "_LIBRARY",
+    "inbox_folder_name": "_INBOX",
     "invokedb_list": [
         {
             "name": "<Name of local Invoke instance>",
