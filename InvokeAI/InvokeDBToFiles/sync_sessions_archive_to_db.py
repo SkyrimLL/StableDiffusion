@@ -88,6 +88,8 @@ def main():
         finally:
             db_mapper.disconnect()
 
+    inv.print_finalize_import_warning()
+
 
 if __name__ == "__main__":
     main()

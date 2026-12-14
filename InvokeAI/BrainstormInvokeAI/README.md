@@ -31,6 +31,8 @@ Edit `config.yaml` to customize your benchmark settings:
 ### API Settings
 - `invoke_ai_api`: InvokeAI API v1 endpoint (default: `http://localhost:9090/api/v1`)
 - `invoke_ai_api_v2`: InvokeAI API v2 endpoint (default: `http://localhost:9090/api/v2`)
+- `invoke_ai_email` / `invoke_ai_password`: Login for InvokeAI 7+ **multi-user mode**, where the API returns `401` without a JWT. The tool logs in via `/api/v1/auth/login`, sends `Authorization: Bearer <token>`, and re-authenticates automatically if the token expires. Leave blank for single-user servers. The `INVOKEAI_EMAIL` / `INVOKEAI_PASSWORD` environment variables override these (recommended so the password isn't stored in `config.yaml`).
+- **`.env` file (recommended for credentials)**: copy `.env.sample` to `.env` next to `BrainstormInvokeAI.py` and set `INVOKEAI_EMAIL` / `INVOKEAI_PASSWORD`. It is loaded at startup. Precedence: real environment variables > `.env` > `config.yaml`.
 
 ### Prompt Settings
 - `default_prompt`: Default prompt to use if none provided via `--prompt` argument
@@ -263,6 +265,7 @@ These safeguards ensure the benchmark completes even if individual jobs fail or 
 ### No models found
 - Check that InvokeAI is running and accessible at the configured API endpoint
 - Verify your `base_filter` matches your model base types (use `sdxl`, not `SDXL`)
+- `Failed to fetch models: 401`: InvokeAI 7+ multi-user mode is enabled (check `http://localhost:9090/api/v1/auth/status`). Set `invoke_ai_email` / `invoke_ai_password` (or `INVOKEAI_EMAIL` / `INVOKEAI_PASSWORD` in a `.env` file or the environment)
 
 ### Black images
 - Set `vae_override` in config.yaml to a fp16-fix VAE model

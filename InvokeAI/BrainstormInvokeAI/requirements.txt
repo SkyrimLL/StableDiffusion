@@ -3,3 +3,4 @@ colorama
 requests
 plyer
 ruamel.yaml
+python-dotenv

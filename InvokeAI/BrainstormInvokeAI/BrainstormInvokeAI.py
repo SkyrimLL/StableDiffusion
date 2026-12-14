@@ -14,6 +14,7 @@ from urllib.parse import urlparse, parse_qs
 from colorama import Fore, Style, init
 import yaml
 import requests
+from dotenv import load_dotenv
 from plyer import notification
 import traceback
 
@@ -23,6 +24,19 @@ init(autoreset=True)
 CONFIG_FILE = os.path.join(os.path.dirname(__file__), "config.yaml")
 PAGE_TEMPLATE_FILE = os.path.join(os.path.dirname(__file__), "templates", "index.html")
 MODEL_ERRORS_FILE = os.path.join(os.path.dirname(__file__), "data", "model_errors.json")
+ENV_FILE = os.path.join(os.path.dirname(__file__), ".env")
+
+
+def load_env_file(path):
+    """Loads secrets such as INVOKEAI_EMAIL/INVOKEAI_PASSWORD from a local .env file.
+
+    Variables already set in the process environment take precedence.
+    """
+    if not os.path.exists(path):
+        return False
+    load_dotenv(path, override=False)
+    print(f">> Loaded environment variables from {path}")
+    return True
 
 
 class ModelErrorLog:
@@ -64,10 +78,93 @@ class ModelErrorLog:
         print(f"Model error recorded in: {self.path}")
 
 
-def get_batch_errors(batch_id, api_url):
+class InvokeAuthError(requests.RequestException):
+    """Raised when InvokeAI multi-user authentication fails."""
+
+
+class InvokeAIClient:
+    """HTTP adapter for InvokeAI that adds JWT auth when multi-user mode is enabled.
+
+    Without credentials it sends anonymous requests (single-user servers).
+    """
+
+    def __init__(self, auth_api_url=None, email=None, password=None):
+        self.auth_api_url = auth_api_url
+        self.email = email
+        self.password = password
+        self._token = None
+        self._lock = threading.Lock()
+
+    @classmethod
+    def from_config(cls, config):
+        """Builds a client; INVOKEAI_EMAIL / INVOKEAI_PASSWORD env vars override config."""
+        return cls(
+            auth_api_url=config.get('invoke_ai_api'),
+            email=os.environ.get('INVOKEAI_EMAIL') or config.get('invoke_ai_email'),
+            password=os.environ.get('INVOKEAI_PASSWORD') or config.get('invoke_ai_password'),
+        )
+
+    @property
+    def has_credentials(self):
+        return bool(self.auth_api_url and self.email and self.password)
+
+    def _login(self):
+        response = requests.post(
+            f"{self.auth_api_url}/auth/login",
+            json={"email": self.email, "password": self.password, "remember_me": True},
+            timeout=10,
+        )
+        if response.status_code != 200:
+            raise InvokeAuthError(
+                f"InvokeAI login failed for {self.email}: "
+                f"{response.status_code} - {response.text}"
+            )
+        self._token = response.json()["token"]
+
+    def _auth_headers(self, refresh=False):
+        if not self.has_credentials:
+            return {}
+        with self._lock:
+            if refresh or not self._token:
+                self._login()
+            return {"Authorization": f"Bearer {self._token}"}
+
+    def request(self, method, url, **kwargs):
+        """Sends a request, re-authenticating once if the token was rejected."""
+        extra_headers = kwargs.pop('headers', None) or {}
+        send = getattr(requests, method)
+        response = send(url, headers={**extra_headers, **self._auth_headers()}, **kwargs)
+        if response.status_code == 401 and self.has_credentials:
+            response = send(
+                url, headers={**extra_headers, **self._auth_headers(refresh=True)}, **kwargs
+            )
+        return response
+
+    def get(self, url, **kwargs):
+        return self.request('get', url, **kwargs)
+
+    def post(self, url, **kwargs):
+        return self.request('post', url, **kwargs)
+
+
+def _client_or_default(client):
+    return client if client is not None else InvokeAIClient()
+
+
+def describe_http_failure(status_code):
+    """Adds a hint for auth failures, which InvokeAI 7 multi-user mode produces."""
+    if status_code == 401:
+        return (f"{status_code} (unauthorized - InvokeAI multi-user mode is enabled; set "
+                f"invoke_ai_email/invoke_ai_password in config.yaml or "
+                f"INVOKEAI_EMAIL/INVOKEAI_PASSWORD in .env or the environment)")
+    return str(status_code)
+
+
+def get_batch_errors(batch_id, api_url, client=None):
     """Retrieves the server's error details, which batch status omits."""
+    client = _client_or_default(client)
     try:
-        response = requests.get(f"{api_url}/queue/default/list_all", timeout=10)
+        response = client.get(f"{api_url}/queue/default/list_all", timeout=10)
         response.raise_for_status()
         items = response.json()
         if not isinstance(items, list):
@@ -101,6 +198,11 @@ CONFIG_FIELDS = [
      "help": "Base URL for the InvokeAI v1 API (queueing/monitoring)."},
     {"key": "invoke_ai_api_v2", "label": "InvokeAI API URL (v2)", "type": "text", "value_type": "str",
      "help": "Base URL for the InvokeAI v2 API (model listing)."},
+    {"key": "invoke_ai_email", "label": "InvokeAI Login Email", "type": "text", "value_type": "str",
+     "help": "Required when InvokeAI multi-user mode is enabled (v7+). Blank = anonymous. "
+                  "INVOKEAI_EMAIL from env or .env overrides."},
+    {"key": "invoke_ai_password", "label": "InvokeAI Login Password", "type": "password", "value_type": "str",
+          "help": "Password for the login email. INVOKEAI_PASSWORD from env or .env overrides (preferred)."},
     {"key": "default_prompt", "label": "Default Prompt", "type": "textarea", "value_type": "str",
      "help": "Prompt used for every model when none is passed on the command line."},
     {"key": "positive_prompt", "label": "Positive Prompt Additions", "type": "text", "value_type": "str",
@@ -203,15 +305,17 @@ def save_config(config_path, form_values):
     return updates
 
 
-def get_all_models(api_url, base_filter=None, model_type="main"):
+def get_all_models(api_url, base_filter=None, model_type="main", client=None):
     """Fetches all available models from InvokeAI, optionally filtered by base model."""
     print(f" -> Fetching models from InvokeAI API...")
+    client = _client_or_default(client)
     try:
         params = {"model_type": model_type} if model_type else {}
-        response = requests.get(f"{api_url}/models/", params=params)
+        response = client.get(f"{api_url}/models/", params=params)
         
         if response.status_code != 200:
-            print(f"{Fore.RED}❌ Failed to fetch models: {response.status_code}{Style.RESET_ALL}")
+            print(f"{Fore.RED}❌ Failed to fetch models: "
+                  f"{describe_http_failure(response.status_code)}{Style.RESET_ALL}")
             return []
         
         models = response.json().get('models', [])
@@ -248,11 +352,12 @@ def get_all_models(api_url, base_filter=None, model_type="main"):
         return []
 
 
-def get_vae_info(target_name, api_url):
+def get_vae_info(target_name, api_url, client=None):
     """Fetches model info for a VAE by name from Invoke AI."""
     print(f" -> Looking up VAE info for: {target_name}")
+    client = _client_or_default(client)
     try:
-        response = requests.get(f"{api_url}/models/", params={"model_type": "vae"})
+        response = client.get(f"{api_url}/models/", params={"model_type": "vae"})
         if response.status_code != 200:
             return None
         models = response.json().get('models', [])
@@ -275,8 +380,9 @@ def get_vae_info(target_name, api_url):
         return None
 
 
-def queue_to_invoke(prompt, model_info, cfg_params, vae_info=None, on_error=None):
+def queue_to_invoke(prompt, model_info, cfg_params, vae_info=None, on_error=None, client=None):
     """Submits a modular graph to Invoke AI to generate an image."""
+    client = _client_or_default(client)
     seed = cfg_params.get('seed')
     if seed is None:
         seed = random.randint(0, 2**32 - 1)
@@ -350,7 +456,7 @@ def queue_to_invoke(prompt, model_info, cfg_params, vae_info=None, on_error=None
     payload = {"batch": {"graph": graph, "runs": 1}}
     
     try:
-        res = requests.post(f"{invoke_ai_api}/queue/default/enqueue_batch", json=payload)
+        res = client.post(f"{invoke_ai_api}/queue/default/enqueue_batch", json=payload)
         
         if res.status_code in [200, 201]:
             batch_id = res.json()['batch']['batch_id']
@@ -374,7 +480,7 @@ def queue_to_invoke(prompt, model_info, cfg_params, vae_info=None, on_error=None
     return None
 
 
-def monitor_queue(batch_ids, api_url, batch_timeout=600, max_retries=3, on_error=None):
+def monitor_queue(batch_ids, api_url, batch_timeout=600, max_retries=3, on_error=None, client=None):
     """Polls the Invoke AI Queue API to track batch completion status with timing.
     
     Args:
@@ -383,10 +489,12 @@ def monitor_queue(batch_ids, api_url, batch_timeout=600, max_retries=3, on_error
         batch_timeout: Maximum seconds to wait for a single batch (default: 600s/10min)
         max_retries: Maximum consecutive errors before skipping a batch (default: 3)
         on_error: Optional callback receiving batch ID and error details.
+        client: Optional InvokeAIClient used for (authenticated) requests.
     
     Returns:
         dict: Mapping of batch_id to completion data (status, elapsed, completed, errors, canceled)
     """
+    client = _client_or_default(client)
     pending_batches = {
         b_id: {
             "start_time": time.time(),
@@ -428,7 +536,7 @@ def monitor_queue(batch_ids, api_url, batch_timeout=600, max_retries=3, on_error
 
             poll_error = None
             try:
-                response = requests.get(url, timeout=10)
+                response = client.get(url, timeout=10)
                 
                 if response.status_code == 200:
                     # Reset error count on successful response
@@ -580,7 +688,7 @@ def monitor_queue(batch_ids, api_url, batch_timeout=600, max_retries=3, on_error
                 if result and result.get("errors", 0) > 0 and result["status"] in (
                     "failed", "completed_with_issues"
                 ):
-                    result.update(get_batch_errors(b_id, api_url))
+                    result.update(get_batch_errors(b_id, api_url, client=client))
                 if on_error and (
                     poll_error or (result and result["status"] != "completed")
                 ):
@@ -647,7 +755,10 @@ def execute_benchmark(config, output_file=None):
     iterations = config.get('iterations', 1)
 
     # Fetch all available models
-    all_models = get_all_models(invoke_ai_api_v2, base_filter=base_filter, model_type="main")
+    client = InvokeAIClient.from_config(config)
+    all_models = get_all_models(
+        invoke_ai_api_v2, base_filter=base_filter, model_type="main", client=client
+    )
     
     if not all_models:
         print(f"{Fore.RED}❌ No models found. Check your InvokeAI connection.{Style.RESET_ALL}")
@@ -667,7 +778,7 @@ def execute_benchmark(config, output_file=None):
     vae_override_name = config.get('vae_override', '').strip()
     vae_info = None
     if vae_override_name:
-        vae_info = get_vae_info(vae_override_name, invoke_ai_api_v2)
+        vae_info = get_vae_info(vae_override_name, invoke_ai_api_v2, client=client)
 
     # Display benchmark configuration
     print(f"\n{Fore.CYAN}{'='*60}{Style.RESET_ALL}")
@@ -706,6 +817,7 @@ def execute_benchmark(config, output_file=None):
             batch_id = queue_to_invoke(
                 prompt, model_info, cfg_params, vae_info,
                 on_error=lambda details, context=context: error_log.record(context, details),
+                client=client,
             )
             if batch_id:
                 batch_info.append({
@@ -741,7 +853,7 @@ def execute_benchmark(config, output_file=None):
     try:
         batch_results = monitor_queue(
             batch_ids, invoke_ai_api, batch_timeout=batch_timeout,
-            max_retries=max_retries, on_error=record_batch_error,
+            max_retries=max_retries, on_error=record_batch_error, client=client,
         )
     except KeyboardInterrupt:
         print(f"\n{Fore.YELLOW}⚠️ Monitoring interrupted by user. Jobs will continue in InvokeAI.{Style.RESET_ALL}")
@@ -1098,6 +1210,8 @@ def main():
     )
 
     args = parser.parse_args()
+
+    load_env_file(ENV_FILE)
 
     # Load configuration and merge CLI overrides before running the benchmark
     config = load_config(CONFIG_FILE)

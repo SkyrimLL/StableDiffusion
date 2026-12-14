@@ -1,3 +1,4 @@
+colorama
 pandas
 pillow
 tqdm

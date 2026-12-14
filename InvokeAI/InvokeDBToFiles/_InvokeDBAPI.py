@@ -11,6 +11,7 @@ from datetime import datetime
 from dataclasses import dataclass
 from typing import Optional
 import uuid  
+from colorama import Fore, Style, just_fix_windows_console
 
 ARCHIVE_SYNC_WARNING = """
 !! WARNING: Archive synchronization writes directly to the InvokeAI database and images folder.
@@ -21,6 +22,10 @@ ARCHIVE_SYNC_WARNING = """
 !!    before session timestamps are applied.
 """
 
+FINALIZE_IMPORT_WARNING = (
+    "!! IMPORTANT: Open InvokeAI, go into the Users menu and finalize the import\n"
+    "!!            by assigning the imported images to the user of your choice."
+)
 
 
 @dataclass(frozen=True)
@@ -143,6 +148,12 @@ def confirm_archive_sync(sync_label, invokedbs, input_func=input):
         f"{ARCHIVE_SYNC_WARNING}\n>> About to run: {sync_label}\nTarget InvokeAI instance(s): {target_names}\n",
         input_func=input_func,
     )
+
+
+def print_finalize_import_warning():
+    """Remind the user, in yellow, to finalize the import from InvokeAI's Users menu."""
+    just_fix_windows_console()
+    print(f"\n{Fore.YELLOW}{Style.BRIGHT}{FINALIZE_IMPORT_WARNING}{Style.RESET_ALL}")
 
 
 def confirm_action(warning_message, prompt="Do you want to continue? [y/N]: ", input_func=input):
