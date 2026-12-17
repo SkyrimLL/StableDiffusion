@@ -101,6 +101,7 @@ python sync_folder_archive_to_db.py "D:\Exports\MyFolder" "InvokeAI-5.0"
 | File | Description |
 |---|---|
 | `InvokeDBToFiles.py` | Main script — entry point for database-to-archive backups |
+| `run_backup.bat` | Runs the backup and then prints catalog statistics on Windows |
 | `sync_boards_archive_to_db.py` | Imports images from the boards archive into InvokeAI |
 | `sync_sessions_archive_to_db.py` | Imports images from the sessions archive into InvokeAI |
 | `sync_folder_archive_to_db.py` | Imports a single folder into InvokeAI (date subfolders as sessions, other subfolders as boards) |
@@ -135,6 +136,8 @@ Dependencies: `pandas`, `Pillow`, `tqdm`
 ```bash
 python InvokeDBToFiles.py
 ```
+
+On Windows, run `run_backup.bat` to run the backup followed by catalog statistics. Statistics are skipped if the backup fails.
 
 ---
 

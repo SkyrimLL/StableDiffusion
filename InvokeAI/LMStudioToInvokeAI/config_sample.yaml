@@ -8,6 +8,12 @@ lm_studio_api: "http://localhost:1234/api/v1/chat"
 invoke_ai_api: "http://localhost:9090/api/v1"
 invoke_ai_api_v2: "http://localhost:9090/api/v2"
 
+# InvokeAI 7+ multi-user mode: API calls require a login.
+# Leave blank for single-user servers. INVOKEAI_EMAIL / INVOKEAI_PASSWORD
+# from the environment or a local .env file (see .env.sample) override these.
+invoke_ai_email: ""
+invoke_ai_password: ""
+
 # LM Studio conversation path
 # Use the base home path; the rest is appended in the script
 home: "E:\\Tools"

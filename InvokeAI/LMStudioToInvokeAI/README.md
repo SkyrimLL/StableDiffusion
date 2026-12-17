@@ -22,7 +22,7 @@ Automatically converts your **LM Studio conversations** into AI-generated images
 ### Python Dependencies
 
 ```bash
-pip install requests pyyaml plyer
+pip install requests pyyaml plyer colorama python-dotenv
 ```
 
 ---
@@ -38,6 +38,10 @@ lm_studio_api: "http://localhost:1234/v1/chat/completions"
 # Invoke AI API endpoints
 invoke_ai_api:    "http://localhost:9090/api/v1"
 invoke_ai_api_v2: "http://localhost:9090/api/v2"
+
+# Optional: login for Invoke AI 7+ multi-user mode (blank = anonymous)
+invoke_ai_email:    ""
+invoke_ai_password: ""
 
 # Path to LM Studio conversation files
 home: "C:/Users/YourName/AppData/Roaming/LM Studio"
@@ -67,6 +71,17 @@ number_of_prompt_variants: 1
 # How many images to render per prompt
 number_of_images: 1
 ```
+
+### Invoke AI 7+ authentication (multi-user mode)
+
+When Invoke AI multi-user mode is enabled (check `http://localhost:9090/api/v1/auth/status`), the API returns `401` without a login. The script logs in via `/api/v1/auth/login`, sends `Authorization: Bearer <token>` on every Invoke AI request, and re-authenticates automatically if the token expires. LM Studio requests are not affected.
+
+Provide credentials (recommended: `.env`, so the password isn't stored in `config.yaml`):
+
+1. Copy `.env.sample` to `.env` next to the script and set `INVOKEAI_EMAIL` / `INVOKEAI_PASSWORD`, **or**
+2. Set `invoke_ai_email` / `invoke_ai_password` in `config.yaml`.
+
+Precedence: real environment variables > `.env` > `config.yaml`. Leave all blank for single-user servers.
 
 ---
 
@@ -109,6 +124,7 @@ python LMStudioToInvokeAI.py --model "my-other-sdxl-model"
 LMStudioToInvokeAI/
 ├── LMStudioToInvokeAI.py   # Main script
 ├── config.yaml             # Your local configuration
+├── .env                    # Optional Invoke AI credentials (copy from .env.sample)
 └── README.md               # This file
 ```
 
